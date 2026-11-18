@@ -483,7 +483,8 @@ function makeCirclePolygon(lat, lng, radiusMeters, numSides = 32) {
 }
 
 function fallbackArea(lat, lng, tipo) {
-  const radio = tipo === AREA_TIPO.BODEGA_DESTINO ? RADIO_FALLBACK_GENERAL : RADIO_FALLBACK_ESPECIFICO;
+  const radio =
+    tipo === AREA_TIPO.BODEGA_DESTINO || tipo === AREA_TIPO.BODEGA_ORIGEN ? RADIO_FALLBACK_GENERAL : RADIO_FALLBACK_ESPECIFICO;
   return { fields: { Tipo: tipo, GeoJSON: JSON.stringify(makeCirclePolygon(lat, lng, radio)) } };
 }
 
@@ -572,19 +573,21 @@ async function asegurarEtapaInicial(viajeId, ticketId) {
   });
 }
 
-async function cerrarYAbrirEtapa(viajeId, ticketId, etapaNombre) {
-  await cerrarEtapaAbierta(viajeId);
+// `fecha` (ISO) es opcional: la pasada etapas_last la usa para registrar la hora del reporte GPS en
+// vez de la hora en que corrio el script. Sin ella se mantiene el comportamiento anterior (ahora).
+async function cerrarYAbrirEtapa(viajeId, ticketId, etapaNombre, fecha = new Date().toISOString()) {
+  await cerrarEtapaAbierta(viajeId, fecha);
   if (!etapaNombre) return; // transicion sin etapa asociada (ej. viaje terminando)
   await supabase.from("etapas").insert({
     viaje_id: viajeId,
     ticket_id: ticketId,
     etapa: etapaNombre,
-    fecha_inicio: new Date().toISOString(),
+    fecha_inicio: fecha,
     estado_evento: "En Proceso",
   });
 }
 
-async function cerrarEtapaAbierta(viajeId) {
+async function cerrarEtapaAbierta(viajeId, fecha = new Date().toISOString()) {
   const { data: abierta } = await supabase
     .from("etapas")
     .select("id")
@@ -594,7 +597,7 @@ async function cerrarEtapaAbierta(viajeId) {
   if (abierta) {
     await supabase
       .from("etapas")
-      .update({ fecha_fin: new Date().toISOString(), estado_evento: "Finalizado" })
+      .update({ fecha_fin: fecha, estado_evento: "Finalizado" })
       .eq("id", abierta.id);
   }
 }
@@ -750,7 +753,7 @@ async function pasada2RevisarEtapas(token) {
     .from("viajes")
     .select("*")
     .eq("estado_envio", "enviado")
-    .not("zona_actual", "in", "(completado,cancelado)");
+    .not("zona_actual", "in", "(completado,cancelado,cerrado_obsoleto)");
 
   // Se trae Areas una sola vez por corrida (antes se re-listaba la tabla completa por cada viaje
   // activo -> con varios viajes simultaneos eso solo ya se comia buena parte del timeout).
@@ -813,26 +816,398 @@ async function pasada2RevisarEtapas(token) {
   console.log(`Pasada 2: ${ok} revisados, ${error} con error de ${(viajesActivos ?? []).length} viajes activos.`);
 }
 
+// Pasada de cierre — Airtable es la fuente de verdad del fin de un viaje. Si el ticket ya no esta
+// "En proceso" (Completo/Cancelado) el viaje abierto en Supabase se cierra, SIN consultar Satrack
+// (no gasta el cupo de 1 consulta nueva cada 2 min). Sin esta pasada, con PASADAS=crear nadie cierra
+// viajes y se acumulan abiertos (2026-11-17: 1.626 abiertos, 1.563 ya terminados en Airtable).
+//   DRY_RUN=1   solo imprime lo que cerraria, no escribe nada.
+//   CIERRE_MAX  tope de cierres por corrida (default 100); si hay mas, no cierra y lo deja en el log.
+const ZONAS_CERRADAS = ["completado", "cancelado", "cerrado_obsoleto"];
+const ESTADO_AIRTABLE_A_ZONA = { Completo: "completado", Cancelado: "cancelado" };
+
+async function pasadaCerrarPorAirtable() {
+  const dryRun = process.env.DRY_RUN === "1";
+  const max = Number(process.env.CIERRE_MAX || 100);
+
+  // 1) Tickets "En proceso" en Airtable (una sola consulta paginada).
+  const enProceso = await airtableListAll(TICKETS_TABLE, {
+    filterByFormula: "{Estado Ticket} = 'En proceso'",
+    "fields[]": "Estado Ticket",
+    pageSize: "100",
+  });
+  // Si Airtable no devuelve ninguno, es mas probable un fallo/filtro roto que "todo termino":
+  // no se cierra nada.
+  if (enProceso.length === 0) {
+    console.warn("Pasada cierre: Airtable devolvio 0 tickets 'En proceso'; se omite por seguridad.");
+    return;
+  }
+  const idsEnProceso = new Set(enProceso.map((r) => r.id));
+
+  // 2) Viajes abiertos en Supabase (PostgREST corta en 1000 filas: se pagina).
+  const abiertos = [];
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await supabase
+      .from("viajes")
+      .select("id, ticket_id, airtable_record_id, zona_actual")
+      .not("zona_actual", "in", `(${ZONAS_CERRADAS.join(",")})`)
+      .not("airtable_record_id", "is", null)
+      .order("creado_en", { ascending: false })
+      .range(from, from + 999);
+    if (error) throw new Error(`Supabase viajes abiertos: ${error.message}`);
+    abiertos.push(...data);
+    if (data.length < 1000) break;
+  }
+
+  // 3) Candidatos: abiertos cuyo ticket ya no esta en "En proceso".
+  const candidatos = abiertos.filter((v) => !idsEnProceso.has(v.airtable_record_id));
+
+  // 4) Estado real de cada candidato (lotes de 40 ids por formula OR).
+  const estado = new Map();
+  for (let i = 0; i < candidatos.length; i += 40) {
+    const lote = candidatos.slice(i, i + 40);
+    const formula = `OR(${lote.map((v) => `RECORD_ID()='${v.airtable_record_id}'`).join(",")})`;
+    const regs = await airtableListAll(TICKETS_TABLE, { filterByFormula: formula, "fields[]": "Estado Ticket", pageSize: "100" });
+    for (const r of regs) estado.set(r.id, r.fields["Estado Ticket"]);
+  }
+
+  const aCerrar = [];
+  const sinClasificar = [];
+  for (const v of candidatos) {
+    const zona = ESTADO_AIRTABLE_A_ZONA[estado.get(v.airtable_record_id)];
+    if (zona) aCerrar.push({ ...v, zonaNueva: zona });
+    else sinClasificar.push({ ticket_id: v.ticket_id, estado_airtable: estado.get(v.airtable_record_id) ?? "(no encontrado)" });
+  }
+
+  const detalle = { abiertos: abiertos.length, candidatos: candidatos.length, a_cerrar: aCerrar.length, sin_clasificar: sinClasificar, dry_run: dryRun };
+  console.log(`Pasada cierre: ${abiertos.length} abiertos, ${aCerrar.length} a cerrar, ${sinClasificar.length} sin clasificar${dryRun ? " [DRY_RUN]" : ""}.`);
+
+  if (aCerrar.length > max) {
+    console.warn(`Pasada cierre: ${aCerrar.length} > CIERRE_MAX=${max}; no se cierra nada, revisar a mano.`);
+    detalle.omitido_por_tope = true;
+    if (!dryRun) await supabase.from("log_sincronizacion").insert({ pasada: "cerrar_por_airtable", tickets_procesados: aCerrar.length, tickets_ok: 0, tickets_error: 0, detalle });
+    return;
+  }
+  if (dryRun) {
+    for (const v of aCerrar.slice(0, 20)) console.log(`  cerraria ${v.ticket_id} (${v.zona_actual} -> ${v.zonaNueva})`);
+    return;
+  }
+
+  // 5) Cierre.
+  let ok = 0;
+  let error = 0;
+  const errores = [];
+  for (const v of aCerrar) {
+    try {
+      await cerrarEtapaAbierta(v.id);
+      const { error: e } = await supabase.from("viajes").update({ zona_actual: v.zonaNueva }).eq("id", v.id);
+      if (e) throw new Error(e.message);
+      ok++;
+    } catch (err) {
+      error++;
+      errores.push({ ticket_id: v.ticket_id, error: err.message });
+    }
+  }
+  await supabase.from("log_sincronizacion").insert({
+    pasada: "cerrar_por_airtable",
+    tickets_procesados: aCerrar.length,
+    tickets_ok: ok,
+    tickets_error: error,
+    detalle: { ...detalle, errores },
+  });
+  console.log(`Pasada cierre: ${ok} cerrados, ${error} con error.`);
+}
+
+// Pasada etapas_last — etapas y FIN de viaje a partir de la posicion (API de ubicacion `last`), sin
+// viajes en Satrack: no usa SendTrips/ManualStart/GetEvents, asi que no gasta el cupo de 1 consulta
+// nueva cada 2 min. El ticket de Airtable es el viaje; Satrack solo aporta donde esta el camion.
+//   Una sola llamada `last` con todas las placas activas (lotes de 50).
+//   Un viaje por placa a la vez: el mas antiguo que sigue abierto (los demas se reportan).
+//   Secuencia: sin_asignar -> bodega_origen/area_carga -> en_ruta -> bodega_destino/area_descarga.
+//     - "En Ruta Destino" solo se abre despues de haber pisado el origen (antes, en_ruta es el
+//       camion yendo hacia el cargue y NO abre etapa).
+//     - FIN de viaje = salir de bodega_destino/area_descarga hacia afuera -> completado.
+//   Confirmacion anti-rebote: una transicion se aplica cuando la MISMA zona candidata se observa en
+//   dos reportes separados >= CONFIRMAR_MIN (2) min; el fin de viaje >= FIN_CONFIRMAR_MIN (5) min. La hora
+//   de la etapa es la del primer reporte que la vio (no la de ejecucion).
+//   Requiere columnas en viajes: ultima_lat, ultima_lng, ultima_posicion_en, zona_pendiente,
+//   zona_pendiente_desde (ver documentos_satrack/migracion_etapas_last.sql).
+//   DRY_RUN=1 no escribe nada; SIN_CONFIRMACION=1 (con DRY_RUN) muestra la transicion candidata
+//   sin esperar la segunda observacion.
+// Solo se trabajan viajes creados desde el 17/11/2026 00:00 hora Ecuador (05:00 UTC): lo anterior se
+// cerro como cerrado_obsoleto/completado y no se reconstruye. Se puede sobreescribir con VIAJES_DESDE.
+const VIAJES_DESDE = process.env.VIAJES_DESDE || "2026-11-17T05:00:00Z";
+// Viajes creados antes de esta fecha (18/11/2026 00:00 Ecuador) se "adoptan" en su zona actual sin
+// reconstruir el origen. Los creados despues siguen la secuencia completa.
+const ADOPTAR_ANTES = process.env.ADOPTAR_ANTES || "2026-11-18T05:00:00Z";
+const SIN_ORIGEN_KM = Number(process.env.SIN_ORIGEN_KM || 5);
+const SIN_ORIGEN_MIN = Number(process.env.SIN_ORIGEN_MIN || 30);
+function distanciaKm(lat1, lng1, lat2, lng2) {
+  const rad = (x) => (x * Math.PI) / 180;
+  const h = Math.sin(rad(lat2 - lat1) / 2) ** 2 + Math.cos(rad(lat1)) * Math.cos(rad(lat2)) * Math.sin(rad(lng2 - lng1) / 2) ** 2;
+  return 2 * 6371 * Math.asin(Math.sqrt(h));
+}
+const CONFIRMAR_MIN = Number(process.env.CONFIRMAR_MIN || 2);
+const FIN_CONFIRMAR_MIN = Number(process.env.FIN_CONFIRMAR_MIN || 5);
+const esOrigen = (z) => z === AREA_TIPO.BODEGA_ORIGEN || z === AREA_TIPO.AREA_CARGA;
+const esDestino = (z) => z === AREA_TIPO.BODEGA_DESTINO || z === AREA_TIPO.AREA_DESCARGA;
+
+async function getLastLocations(token, placas) {
+  const mapa = new Map();
+  for (let i = 0; i < placas.length; i += 50) {
+    const lote = placas.slice(i, i + 50).map((p) => p.replace(/["\\]/g, ""));
+    const query = `{ last(serviceCodes: ${JSON.stringify(lote)}) { serviceCode latitude longitude generationDateEpochGMT speed locationStatus description } }`;
+    const res = await fetch(`${SATRACK_EVENTS_API_BASE}/api/location`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ query }),
+    });
+    if (!res.ok) throw new Error(`Satrack ubicacion last -> ${res.status}: ${(await res.text()).slice(0, 200)}`);
+    const json = await res.json();
+    if (json.errors) throw new Error(`Satrack ubicacion last: ${JSON.stringify(json.errors).slice(0, 200)}`);
+    for (const p of json?.data?.last ?? []) mapa.set(p.serviceCode, p);
+  }
+  return mapa;
+}
+
+async function pasadaEtapasLast(eventsToken) {
+  if (!eventsToken) {
+    console.warn("Pasada etapas_last: sin token de la API de ubicacion; se omite.");
+    return;
+  }
+  const dryRun = process.env.DRY_RUN === "1";
+  const sinConfirmacion = dryRun && process.env.SIN_CONFIRMACION === "1";
+
+  const { data: abiertos, error: errAb } = await supabase
+    .from("viajes")
+    .select("*")
+    .not("zona_actual", "in", `(${ZONAS_CERRADAS.join(",")})`)
+    .not("placa_unidad", "is", null)
+    .gte("creado_en", VIAJES_DESDE) // solo viajes generados desde esta fecha (decision 2026-11-17)
+    .order("creado_en", { ascending: true })
+    .limit(1000);
+  if (errAb) throw new Error(`Supabase viajes abiertos: ${errAb.message}`);
+  if (!abiertos.length) return;
+
+  // Un viaje por placa: el mas antiguo abierto.
+  const porPlaca = new Map();
+  const conOtroMasAntiguo = [];
+  for (const v of abiertos) {
+    const k = v.placa_unidad.trim();
+    if (!porPlaca.has(k)) porPlaca.set(k, v);
+    else conOtroMasAntiguo.push(v.ticket_id);
+  }
+  // SOLO_TICKETS (opcional, separados por coma): limita la pasada a esos tickets. Sirve para
+  // probar con escritura real en pocos viajes antes de activarla para todos.
+  if (process.env.SOLO_TICKETS) {
+    const solo = new Set(process.env.SOLO_TICKETS.split(",").map((s) => s.trim()));
+    for (const [placa, v] of [...porPlaca]) if (!solo.has(v.ticket_id)) porPlaca.delete(placa);
+    if (!porPlaca.size) return console.warn("Pasada etapas_last: SOLO_TICKETS no coincide con ningún viaje abierto.");
+  }
+  const locs = await getLastLocations(eventsToken, [...porPlaca.keys()]);
+  const allAreas = await airtableListAll("Areas");
+
+  let aplicados = 0;
+  let error = 0;
+  const filas = [];
+  const errores = [];
+  const alertas = [];
+
+  for (const viaje of porPlaca.values()) {
+    const placa = viaje.placa_unidad.trim();
+    const fila = { ticket: viaje.ticket_id, placa, zona: viaje.zona_actual, detectada: "-", decision: "" };
+    filas.push(fila);
+    try {
+      const loc = locs.get(placa);
+      const valida = loc && loc.generationDateEpochGMT > 1e9 && (!loc.locationStatus || loc.locationStatus === "Report");
+      if (!valida) {
+        fila.decision = `sin posición válida${loc?.locationStatus && loc.locationStatus !== "Report" ? ` (${loc.locationStatus})` : ""}`;
+        continue;
+      }
+      const ts = new Date(loc.generationDateEpochGMT * 1000).toISOString();
+
+      const ticket = await airtableGetRecord(TICKETS_TABLE, viaje.airtable_record_id);
+      await sleep(220);
+      const clienteOrigenId = ticket.fields["RUC Cliente"]?.[0];
+      const destinoRecordId = ticket.fields["Destino 2"]?.[0];
+      const destinoRecord = destinoRecordId ? await airtableGetRecord("Destino", destinoRecordId) : null;
+      if (destinoRecordId) await sleep(220);
+      const clienteDestinoId = destinoRecord?.fields["Cliente Destino"]?.[0];
+
+      let areasOrigen = areasFor(allAreas, clienteOrigenId, null);
+      if (viaje.origen_lat != null) {
+        for (const tipo of [AREA_TIPO.BODEGA_ORIGEN, AREA_TIPO.AREA_CARGA]) {
+          if (!areasOrigen.some((a) => normalize(a.fields["Tipo"]) === tipo)) {
+            areasOrigen = areasOrigen.concat(fallbackArea(viaje.origen_lat, viaje.origen_lng, tipo));
+          }
+        }
+      }
+      const areas = areasOrigen.concat(areasParaDestinoConFallback(allAreas, clienteDestinoId, destinoRecord));
+
+      const point = { type: "Feature", geometry: { type: "Point", coordinates: [loc.longitude, loc.latitude] } };
+      const detectada = detectarZona(point, areas);
+      fila.detectada = detectada;
+      const zona = viaje.zona_actual;
+
+      // Zona candidata segun la secuencia
+      let candidata = null; // zona nueva
+      let fin = false;
+      let sinOrigen = false;
+      let nota = "";
+      // Viajes "adoptados": creados antes de ADOPTAR_ANTES (ya en camino cuando se activo este
+      // seguimiento). Sin historial (byDate devuelve vacio) no se puede saber si ya pasaron por el
+      // origen: se adoptan en la zona donde se les ve, SIN etapas de origen. Opcion A (2026-11-17).
+      const adoptado = new Date(viaje.creado_en) < new Date(ADOPTAR_ANTES);
+      if (zona === "sin_asignar") {
+        if (esOrigen(detectada)) candidata = detectada;
+        else if (adoptado && (detectada === "en_ruta" || esDestino(detectada))) {
+          candidata = detectada;
+          nota = "adoptado: origen no observado (sin etapas de origen)";
+        } else if (detectada === "en_ruta" && (loc.speed ?? 0) > 0 && viaje.origen_lat != null &&
+          distanciaKm(loc.latitude, loc.longitude, viaje.origen_lat, viaje.origen_lng) > SIN_ORIGEN_KM) {
+          // Alerta 2: viaje nuevo que se mueve lejos del origen sin haber pisado su poligono. Si
+          // se mantiene SIN_ORIGEN_MIN minutos asi, se adopta en ruta (no queda atascado).
+          candidata = "en_ruta";
+          sinOrigen = true;
+          nota = `salió sin pasar por el origen (en movimiento a >${SIN_ORIGEN_KM} km): revisar el polígono del cliente`;
+        } else if (esDestino(detectada)) nota = "llegó a destino sin pasar por origen";
+        else nota = "aún no llega al origen";
+      } else if (esOrigen(zona)) {
+        if (detectada !== zona) candidata = detectada;
+        if (esDestino(detectada)) nota = "salto origen->destino sin ver la ruta";
+      } else if (zona === "en_ruta") {
+        if (esDestino(detectada)) candidata = detectada;
+      } else if (esDestino(zona)) {
+        if (detectada === "en_ruta") fin = true;
+        else if (detectada !== zona && esDestino(detectada)) candidata = detectada;
+      }
+
+      // Alerta 1: el camion sale del origen (o ya va en ruta) y el ticket no tiene Destino 2: no se
+      // puede detectar llegada ni fin por posicion; operaciones debe cargarlo. Se lee en vivo de
+      // Airtable, asi que en cuanto lo carguen la deteccion empieza sola.
+      const enSalida = (esOrigen(zona) && detectada === "en_ruta") || zona === "en_ruta" || candidata === "en_ruta";
+      if (enSalida && !destinoRecordId) {
+        alertas.push({ tipo: "salio_sin_destino", ticket: viaje.ticket_id, placa, detalle: "salió del origen / va en ruta y el ticket no tiene Destino 2" });
+        nota = (nota ? nota + " · " : "") + "ALERTA: sin Destino 2 (no se detectará llegada ni fin)";
+      }
+      if (sinOrigen) alertas.push({ tipo: "salio_sin_pasar_por_origen", ticket: viaje.ticket_id, placa, detalle: "en movimiento lejos del origen sin haber pisado su polígono" });
+
+      const objetivo = fin ? "fin" : candidata;
+      const minutos = fin ? FIN_CONFIRMAR_MIN : sinOrigen ? SIN_ORIGEN_MIN : CONFIRMAR_MIN;
+      let aplicar = false;
+      let pendiente = null;
+      let pendienteDesde = null;
+      let desdeEtapa = ts;
+      if (objetivo) {
+        if (viaje.zona_pendiente === objetivo && viaje.zona_pendiente_desde) {
+          // Con reporte nuevo: tiempo entre el primer reporte que vio la zona y este. Sin reporte nuevo
+          // (camion detenido/motor apagado reporta muy poco): su ultima posicion sigue vigente, asi
+          // que cuenta el tiempo transcurrido desde ese reporte hasta ahora.
+          const desdeMs = new Date(viaje.zona_pendiente_desde).getTime();
+          const mismoReporte = new Date(ts).getTime() === desdeMs;
+          const espera = ((mismoReporte ? Date.now() : new Date(ts).getTime()) - desdeMs) / 60000;
+          pendiente = objetivo;
+          pendienteDesde = viaje.zona_pendiente_desde;
+          desdeEtapa = viaje.zona_pendiente_desde;
+          aplicar = espera >= minutos;
+          if (!aplicar) fila.decision = `esperando confirmación de ${fin ? "FIN" : objetivo} (${Math.round(espera)}/${minutos} min)`;
+        } else {
+          pendiente = objetivo;
+          pendienteDesde = ts;
+          fila.decision = `${fin ? "FIN de viaje" : "→ " + objetivo} candidato, 1ª observación`;
+        }
+        if (sinConfirmacion) aplicar = true;
+      }
+      if (aplicar) {
+        fila.decision = fin ? `FIN de viaje (completado) desde ${desdeEtapa}` : `${zona} → ${candidata} desde ${desdeEtapa}`;
+      } else if (!objetivo && !fila.decision) {
+        fila.decision = nota || "sin cambio";
+      } else if (nota) {
+        fila.decision += ` · ${nota}`;
+      }
+
+      if (dryRun) continue;
+
+      await asegurarEtapaInicial(viaje.id, viaje.ticket_id);
+      const cambios = {
+        ultima_lat: loc.latitude,
+        ultima_lng: loc.longitude,
+        ultima_posicion_en: ts,
+        zona_pendiente: aplicar ? null : pendiente,
+        zona_pendiente_desde: aplicar ? null : pendienteDesde,
+      };
+      if (aplicar && fin) {
+        await cerrarEtapaAbierta(viaje.id, desdeEtapa);
+        cambios.zona_actual = "completado";
+      } else if (aplicar) {
+        await cerrarYAbrirEtapa(viaje.id, viaje.ticket_id, etapaParaTransicion(zona, candidata), desdeEtapa);
+        cambios.zona_actual = candidata;
+      }
+      const { error: errUp } = await supabase.from("viajes").update(cambios).eq("id", viaje.id);
+      if (errUp) throw new Error(errUp.message);
+      if (aplicar) aplicados++;
+    } catch (err) {
+      error++;
+      fila.decision = `ERROR: ${err.message}`;
+      errores.push({ ticket_id: viaje.ticket_id, error: err.message });
+    }
+  }
+
+  console.table(filas);
+  console.log(
+    `Pasada etapas_last: ${porPlaca.size} placas, ${aplicados} transiciones aplicadas, ${error} con error, ` +
+      `${conOtroMasAntiguo.length} viajes omitidos por placa con un viaje más antiguo abierto${dryRun ? " [DRY_RUN]" : ""}.`
+  );
+  const sinDestino = alertas.filter((a) => a.tipo === "salio_sin_destino");
+  const sinOrigenA = alertas.filter((a) => a.tipo === "salio_sin_pasar_por_origen");
+  console.log(`Alertas: ${sinDestino.length} salieron/van en ruta sin Destino 2 · ${sinOrigenA.length} en movimiento sin pasar por el origen.`);
+  if (sinDestino.length) console.log("  Sin Destino 2 (operaciones debe cargarlo):", sinDestino.map((a) => `${a.ticket} (${a.placa})`).join(", "));
+  if (sinOrigenA.length) console.log("  Sin pasar por origen (revisar polígono):", sinOrigenA.map((a) => `${a.ticket} (${a.placa})`).join(", "));
+  if (dryRun) return;
+  const { error: errLog } = await supabase.from("log_sincronizacion").insert({
+    pasada: "etapas_last",
+    tickets_procesados: porPlaca.size,
+    tickets_ok: porPlaca.size - error,
+    tickets_error: error,
+    detalle: { aplicados, errores, alertas, omitidos_por_placa: conOtroMasAntiguo },
+  });
+  if (errLog) console.warn(`No se pudo escribir log_sincronizacion: ${errLog.message}`);
+}
+
 // ---------------------------------------------------------------------------
 
 async function main() {
-  const token = await getSatrackToken();
+  // Pasadas que solo usan Airtable/Supabase/ubicacion no necesitan el token TMS de Satrack: asi un
+  // fallo del TMS no impide cerrar viajes ni calcular etapas.
+  const lista = (process.env.PASADAS || "").split(",").map((s) => s.trim()).filter(Boolean);
+  const necesitaTms = !lista.length || lista.some((p) => !["cierre", "etapas_last"].includes(p));
+  const soloCierre = lista.length > 0 && lista.every((p) => p === "cierre");
+  const token = necesitaTms ? await getSatrackToken() : null;
 
   // Credenciales de la API de eventos son opcionales -- si fallan o no estan puestas, se saltan las
   // pasadas que dependen de ella sin tumbar el resto del sync. Se obtiene ANTES de la Pasada 1 para
   // que un ticket reactivado por pasadaRecuperarCancelados alcance a procesarse en la misma corrida.
   let eventsToken = null;
-  if (SATRACK_EVENTS_CLIENT_ID && SATRACK_EVENTS_CLIENT_SECRET) {
+  if (!soloCierre && SATRACK_EVENTS_CLIENT_ID && SATRACK_EVENTS_CLIENT_SECRET) {
     try {
       eventsToken = await getSatrackEventsToken();
     } catch (err) {
       console.warn(`No se pudo autenticar con la API de eventos de ubicación: ${err.message}`);
     }
   }
-  await pasadaRecuperarCancelados(eventsToken);
-  await pasada1CrearViajes(token);
-  await pasadaAsignacionOrigen(eventsToken);
-  await pasada2RevisarEtapas(token);
+  // PASADAS (opcional, separadas por coma) limita que pasadas corren: recuperar, crear, asignacion,
+  // etapas. Sin la variable corren todas. Se usa mientras la cuota de GetEvents (1 placa distinta
+  // cada 2 min) impide que asignacion/etapas funcionen: PASADAS=crear deja solo el envio de viajes.
+  const activas = process.env.PASADAS ? new Set(process.env.PASADAS.split(",").map((s) => s.trim())) : null;
+  const corre = (nombre) => !activas || activas.has(nombre);
+  if (activas) console.log(`PASADAS=${[...activas].join(",")}`);
+
+  if (corre("cierre")) await pasadaCerrarPorAirtable();
+  // etapas_last NO corre por defecto (solo si se pide en PASADAS): reemplaza a asignacion/etapas.
+  if (activas && activas.has("etapas_last")) await pasadaEtapasLast(eventsToken);
+  if (corre("recuperar")) await pasadaRecuperarCancelados(eventsToken);
+  if (corre("crear")) await pasada1CrearViajes(token);
+  if (corre("asignacion")) await pasadaAsignacionOrigen(eventsToken);
+  if (corre("etapas")) await pasada2RevisarEtapas(token);
 }
 
 main().catch((err) => {
