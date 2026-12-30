@@ -1013,15 +1013,40 @@ async function pasadaEtapasLast(eventsToken) {
   // Un viaje por placa: el mas antiguo abierto.
   const porPlaca = new Map();
   const conOtroMasAntiguo = [];
-  const otrosPorPlaca = new Map(); // placa -> viajes abiertos que NO se siguen por etapas (hay uno mas antiguo)
+  const otrosPorPlaca = new Map(); // placa -> viajes abiertos que NO se siguen por etapas
+  // Placa con varios viajes abiertos: las etapas las lleva el mas antiguo QUE SIGA ACTIVO. Un viaje
+  // sin ninguna etapa nueva en mas de VIAJE_INACTIVO_HORAS (36 por defecto) se considera abandonado
+  // (ticket sin cerrar en Airtable) y deja de tapar al ticket actual. PRIORIDAD_VIAJE=antiguo
+  // devuelve el comportamiento anterior (siempre el mas antiguo).
+  const horasInactivo = Number(process.env.VIAJE_INACTIVO_HORAS || 36);
+  const porPlacaTodos = new Map();
   for (const v of abiertos) {
     const k = v.placa_unidad.trim();
-    if (!porPlaca.has(k)) porPlaca.set(k, v);
-    else {
-      conOtroMasAntiguo.push(v.ticket_id);
-      (otrosPorPlaca.get(k) ?? otrosPorPlaca.set(k, []).get(k)).push(v);
+    (porPlacaTodos.get(k) ?? porPlacaTodos.set(k, []).get(k)).push(v);
+  }
+  const ultimaActividad = new Map(); // viaje_id -> ms de la ultima etapa (o de su creacion)
+  const idsMultiples = [...porPlacaTodos.values()].filter((l) => l.length > 1).flat().map((v) => v.id);
+  for (let i = 0; i < idsMultiples.length; i += 100) {
+    const { data: et, error: errEt } = await supabase.from("etapas").select("viaje_id, fecha_inicio").in("viaje_id", idsMultiples.slice(i, i + 100));
+    if (errEt) throw new Error(`Supabase etapas: ${errEt.message}`);
+    for (const e of et) {
+      const t = new Date(e.fecha_inicio).getTime();
+      if (t > (ultimaActividad.get(e.viaje_id) ?? 0)) ultimaActividad.set(e.viaje_id, t);
     }
   }
+  const limiteInactivo = Date.now() - horasInactivo * 3600000;
+  const abandonados = [];
+  for (const [k, lista] of porPlacaTodos) {
+    let principal = lista[0]; // lista viene ordenada del mas antiguo al mas nuevo
+    if (lista.length > 1 && process.env.PRIORIDAD_VIAJE !== "antiguo") {
+      const activo = (v) => Math.max(new Date(v.creado_en).getTime(), ultimaActividad.get(v.id) ?? 0) >= limiteInactivo;
+      principal = lista.find(activo) ?? lista[lista.length - 1];
+      for (const v of lista) if (v !== principal && !activo(v) && lista.indexOf(v) < lista.indexOf(principal)) abandonados.push(`${v.ticket_id} (${k})`);
+    }
+    porPlaca.set(k, principal);
+    for (const v of lista) if (v !== principal) { conOtroMasAntiguo.push(v.ticket_id); (otrosPorPlaca.get(k) ?? otrosPorPlaca.set(k, []).get(k)).push(v); }
+  }
+  if (abandonados.length) console.log(`Viajes abandonados (sin etapas hace >${horasInactivo} h; cerrar el ticket en Airtable): ${abandonados.join(", ")}`);
   // SOLO_TICKETS (opcional, separados por coma): limita la pasada a esos tickets. Sirve para
   // probar con escritura real en pocos viajes antes de activarla para todos.
   if (process.env.SOLO_TICKETS) {
