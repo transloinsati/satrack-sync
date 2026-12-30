@@ -969,6 +969,28 @@ async function getLastLocations(token, placas) {
   return mapa;
 }
 
+// Historial de posiciones para depurar y calibrar areas. Un fallo aqui NUNCA debe romper la pasada.
+// POSICIONES_DIAS = dias que se conservan (30 por defecto); POSICIONES=0 lo desactiva.
+async function guardarPosiciones(posiciones, dryRun) {
+  if (process.env.POSICIONES === "0" || dryRun) return;
+  try {
+    if (posiciones.length) {
+      const { error } = await supabase.from("posiciones").upsert(posiciones, { onConflict: "viaje_id,reportado_en", ignoreDuplicates: true });
+      if (error) throw new Error(error.message);
+      console.log(`Posiciones guardadas: ${posiciones.length}`);
+    }
+    // Purga una vez por hora (la pasada corre cada ~3 min).
+    if (new Date().getUTCMinutes() < 3) {
+      const dias = Number(process.env.POSICIONES_DIAS || 30);
+      const corte = new Date(Date.now() - dias * 86400000).toISOString();
+      const { error } = await supabase.from("posiciones").delete().lt("reportado_en", corte);
+      if (error) throw new Error(`purga: ${error.message}`);
+    }
+  } catch (err) {
+    console.warn(`No se pudo guardar el historial de posiciones: ${err.message}`);
+  }
+}
+
 async function pasadaEtapasLast(eventsToken) {
   if (!eventsToken) {
     console.warn("Pasada etapas_last: sin token de la API de ubicacion; se omite.");
@@ -1011,6 +1033,7 @@ async function pasadaEtapasLast(eventsToken) {
   const filas = [];
   const errores = [];
   const alertas = [];
+  const posiciones = []; // historial: un reporte GPS nuevo por viaje (tabla `posiciones`)
 
   for (const viaje of porPlaca.values()) {
     const placa = viaje.placa_unidad.trim();
@@ -1144,6 +1167,14 @@ async function pasadaEtapasLast(eventsToken) {
       }
       const { error: errUp } = await supabase.from("viajes").update(cambios).eq("id", viaje.id);
       if (errUp) throw new Error(errUp.message);
+      // Solo si es un reporte GPS distinto al ya guardado (Satrack repite el mismo `last` hasta que la unidad reporta).
+      if (!viaje.ultima_posicion_en || new Date(viaje.ultima_posicion_en).getTime() !== new Date(ts).getTime()) {
+        posiciones.push({
+          viaje_id: viaje.id, placa, reportado_en: ts, lat: loc.latitude, lng: loc.longitude,
+          velocidad: Number.isFinite(Number(loc.speed)) ? Math.round(Number(loc.speed)) : null,
+          zona_detectada: detectada ?? null, decision: (fila.decision || "").slice(0, 200) || null,
+        });
+      }
       if (aplicar) aplicados++;
     } catch (err) {
       error++;
@@ -1151,6 +1182,8 @@ async function pasadaEtapasLast(eventsToken) {
       errores.push({ ticket_id: viaje.ticket_id, error: err.message });
     }
   }
+
+  await guardarPosiciones(posiciones, dryRun);
 
   console.table(filas);
   console.log(
