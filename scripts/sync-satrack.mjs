@@ -1013,10 +1013,14 @@ async function pasadaEtapasLast(eventsToken) {
   // Un viaje por placa: el mas antiguo abierto.
   const porPlaca = new Map();
   const conOtroMasAntiguo = [];
+  const otrosPorPlaca = new Map(); // placa -> viajes abiertos que NO se siguen por etapas (hay uno mas antiguo)
   for (const v of abiertos) {
     const k = v.placa_unidad.trim();
     if (!porPlaca.has(k)) porPlaca.set(k, v);
-    else conOtroMasAntiguo.push(v.ticket_id);
+    else {
+      conOtroMasAntiguo.push(v.ticket_id);
+      (otrosPorPlaca.get(k) ?? otrosPorPlaca.set(k, []).get(k)).push(v);
+    }
   }
   // SOLO_TICKETS (opcional, separados por coma): limita la pasada a esos tickets. Sirve para
   // probar con escritura real en pocos viajes antes de activarla para todos.
@@ -1180,6 +1184,32 @@ async function pasadaEtapasLast(eventsToken) {
       error++;
       fila.decision = `ERROR: ${err.message}`;
       errores.push({ ticket_id: viaje.ticket_id, error: err.message });
+    }
+  }
+
+  // La posicion es de la PLACA: los otros viajes abiertos de la misma placa (hay uno mas antiguo que
+  // lleva las etapas) tambien reciben el punto actual y su historial. No se les calculan etapas ni zona.
+  if (!dryRun) {
+    for (const [placa, otros] of otrosPorPlaca) {
+      const loc = locs.get(placa);
+      if (!(loc && loc.generationDateEpochGMT > 1e9 && (!loc.locationStatus || loc.locationStatus === "Report"))) continue;
+      const ts = new Date(loc.generationDateEpochGMT * 1000).toISOString();
+      const principal = porPlaca.get(placa)?.ticket_id;
+      for (const v of otros) {
+        try {
+          const { error: errC } = await supabase.from("viajes").update({ ultima_lat: loc.latitude, ultima_lng: loc.longitude, ultima_posicion_en: ts }).eq("id", v.id);
+          if (errC) throw new Error(errC.message);
+          if (!v.ultima_posicion_en || new Date(v.ultima_posicion_en).getTime() !== new Date(ts).getTime()) {
+            posiciones.push({
+              viaje_id: v.id, placa, reportado_en: ts, lat: loc.latitude, lng: loc.longitude,
+              velocidad: Number.isFinite(Number(loc.speed)) ? Math.round(Number(loc.speed)) : null,
+              zona_detectada: null, decision: `posición compartida: la placa lleva las etapas del ticket ${principal ?? "?"}`.slice(0, 200),
+            });
+          }
+        } catch (err) {
+          console.warn(`Posición compartida ${v.ticket_id}: ${err.message}`);
+        }
+      }
     }
   }
 
